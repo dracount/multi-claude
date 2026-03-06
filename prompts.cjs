@@ -210,15 +210,30 @@ function buildTerminalInstruction(terminalCount) {
   return `Use exactly ${terminalCount} terminal(s). Name them appropriately for the task.`;
 }
 
-function buildModelInstruction(model) {
-  return `When launching Claude Code in each terminal, use: claude --dangerously-skip-permissions --model ${model || "sonnet"}`;
+function buildModelInstruction(model, availableModels) {
+  return `When launching Claude Code in each terminal, use: claude --dangerously-skip-permissions --model ${model || "sonnet"}
+
+All worker tasks use Claude. Do NOT launch Gemini or Codex for worker tasks.`;
 }
 
 /**
  * Build a planning-phase prompt that instructs the controller to output a JSON plan.
  * This is a separate, focused invocation — no terminals are started.
  */
-function buildPlanningPrompt(terminalControlPath, goal, memoryContext, terminalInstruction, modelInstruction) {
+function buildPlanningPrompt(terminalControlPath, goal, memoryContext, terminalInstruction, modelInstruction, availableModels) {
+  // Workers default to Claude. The model field is supported in the schema
+  // for future use (e.g. Codex) but the planner should not assign non-Claude
+  // workers until those adapters are production-ready.
+  const multiModelSection = availableModels && availableModels.length > 1
+    ? `
+### Model Routing (Current Rules)
+
+- **Workers**: Use Claude for all worker tasks (default). Do NOT assign "gemini" or "codex" to worker tasks.
+- **model field**: Supported in the schema for future use — leave it unset for now.
+- Planning is handled by the system (Gemini) — you do not need to configure it.
+`
+    : "";
+
   return `You are a senior staff software engineer and expert technical lead planning a project.
 
 ## Your Task
@@ -239,6 +254,7 @@ You MUST output a single JSON code block with this exact structure:
   "tasks": [
     {
       "name": "<terminal-name>",
+      "model": "<optional: 'claude', 'gemini', or 'codex' — omit to use default>",
       "role": "<role title, e.g. Senior Frontend Engineer>",
       "backstory": "<1-2 sentences about this worker's expertise and values>",
       "description": "<focused task description>",
@@ -268,7 +284,8 @@ You MUST output a single JSON code block with this exact structure:
 - **retryLogic**: "FIXED" (constant delay) or "EXPONENTIAL_BACKOFF" (delay doubles each attempt). Default: "FIXED".
 - **retryDelaySeconds**: Delay between retries in seconds. Default: 30.
 - **optional**: If true, task failure won't fail the entire workflow. Use for nice-to-have tasks. Default: false.
-
+- **model**: Which AI model to use for this task (e.g., "claude", "gemini", "codex"). If omitted, uses the plan-level or default model.
+${multiModelSection}
 ## Rules
 
 1. Split work across multiple tasks. ${terminalInstruction}. Minimum 3 tasks, aim for 4-6.

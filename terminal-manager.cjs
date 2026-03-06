@@ -64,7 +64,7 @@ class TerminalManager extends EventEmitter {
    * @param {string} workDir - Working directory
    * @returns {{ name: string, pid: number }}
    */
-  startSession(name, workDir) {
+  startSession(name, workDir, options = {}) {
     // Kill existing session with same name
     if (this._sessions.has(name)) {
       this.stopSession(name);
@@ -82,6 +82,7 @@ class TerminalManager extends EventEmitter {
       env,
     });
 
+    const { adapter } = options;
     const session = {
       pty: proc,
       buffer: [],       // ring buffer of output lines
@@ -90,6 +91,8 @@ class TerminalManager extends EventEmitter {
       exitCode: null,
       pid: proc.pid,
       alive: true,
+      adapter: adapter || null,
+      modelName: adapter ? adapter.name : "claude",
     };
 
     proc.onData((data) => {
@@ -209,9 +212,10 @@ class TerminalManager extends EventEmitter {
   }
 
   /**
-   * Restore a crashed session by spawning a new pty and running `claude --resume`.
+   * Restore a crashed session by spawning a new pty and running the resume command.
+   * Uses the session's adapter if available, otherwise defaults to Claude.
    */
-  restoreSession(name, sessionId, workDir) {
+  restoreSession(name, sessionId, workDir, options = {}) {
     // Validate sessionId to prevent injection (should be alphanumeric + hyphens)
     if (!/^[a-zA-Z0-9_-]+$/.test(sessionId)) {
       throw new Error(`Invalid sessionId: ${sessionId}`);
@@ -221,10 +225,13 @@ class TerminalManager extends EventEmitter {
     this.stopSession(name);
 
     // Start fresh session
-    this.startSession(name, workDir);
+    this.startSession(name, workDir, options);
 
-    // Launch Claude Code with --resume
-    const resumeCmd = `claude --resume "${sessionId}" --dangerously-skip-permissions`;
+    // Build resume command via adapter or default to Claude
+    const { adapter } = options;
+    const resumeCmd = adapter
+      ? adapter.buildResumeCommand(sessionId)
+      : `claude --resume "${sessionId}" --dangerously-skip-permissions`;
     this.sendKeys(name, resumeCmd);
   }
 

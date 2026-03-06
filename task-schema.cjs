@@ -86,6 +86,11 @@ function validateTask(task) {
     errors.push("task.optional must be a boolean");
   }
 
+  // Validate model field
+  if (task.model !== undefined && typeof task.model !== "string") {
+    errors.push("task.model must be a string (e.g., \"claude\", \"gemini\", \"codex\", \"sonnet\", \"gemini-2.5-flash\")");
+  }
+
   // Validate WAIT conditions
   if (task.taskType === TASK_TYPES.WAIT || task.waitCondition) {
     if (!task.waitCondition) {
@@ -114,6 +119,11 @@ function validatePlan(plan) {
   if (!Array.isArray(plan.tasks) || plan.tasks.length === 0) {
     errors.push("plan.tasks must be a non-empty array");
     return { valid: false, errors };
+  }
+
+  // Validate plan-level model field
+  if (plan.model !== undefined && typeof plan.model !== "string") {
+    errors.push("plan.model must be a string");
   }
 
   // Validate workflow-level timeout
