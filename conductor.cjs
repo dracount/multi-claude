@@ -15,7 +15,7 @@ const {
  * for a structured task plan.
  *
  * Emits events instead of calling broadcast() directly, allowing the caller
- * (server.cjs) to wire events to SSE broadcasting.
+ * (server.cjs) to wire events to WebSocket broadcasting.
  *
  * Events emitted:
  *   - 'taskStarted'       (taskName, taskStatus)

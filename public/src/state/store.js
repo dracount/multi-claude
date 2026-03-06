@@ -29,7 +29,7 @@ const state = {
   guardrailResults: null,
 
   // Connection status
-  sseConnected: false,
+  connected: false,
 
   // Agent conversations — name → [{type, content, timestamp, ...}]
   agentConversations: {},

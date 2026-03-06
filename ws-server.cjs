@@ -7,7 +7,7 @@ const WebSocket = require("ws");
  * WsServer — WebSocket server for bidirectional dashboard communication.
  *
  * Attaches to an existing HTTP server at path '/ws'.
- * Replaces SSE for streaming events and adds client-to-server commands.
+ * Handles streaming events and client-to-server commands.
  *
  * Events emitted:
  *   'clientConnected' (ws)        — new client connected, send init data
@@ -17,7 +17,7 @@ class WsServer extends EventEmitter {
   constructor(httpServer) {
     super();
     this._clients = new Set();
-    this.wss = new WebSocket.Server({ server: httpServer, path: "/ws" });
+    this.wss = new WebSocket.Server({ server: httpServer, path: "/ws", maxPayload: 1024 * 1024 });
     this.wss.on("connection", (ws) => this._onConnect(ws));
 
     // Ping/pong keepalive every 30s

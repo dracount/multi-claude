@@ -2,7 +2,7 @@
 "use strict";
 
 const pty = require("node-pty");
-const { execSync } = require("child_process");
+const { execSync, execFileSync } = require("child_process");
 const { EventEmitter } = require("events");
 const fs = require("fs");
 const os = require("os");
@@ -212,6 +212,11 @@ class TerminalManager extends EventEmitter {
    * Restore a crashed session by spawning a new pty and running `claude --resume`.
    */
   restoreSession(name, sessionId, workDir) {
+    // Validate sessionId to prevent injection (should be alphanumeric + hyphens)
+    if (!/^[a-zA-Z0-9_-]+$/.test(sessionId)) {
+      throw new Error(`Invalid sessionId: ${sessionId}`);
+    }
+
     // Kill existing if any
     this.stopSession(name);
 
@@ -267,22 +272,22 @@ class TerminalManager extends EventEmitter {
 
     // Clean up stale branch
     try {
-      execSync(`git -C "${absBase}" branch -D "${branch}" 2>/dev/null`, {
-        encoding: "utf-8", timeout: 10000,
+      execFileSync("git", ["-C", absBase, "branch", "-D", branch], {
+        encoding: "utf-8", timeout: 10000, stdio: "pipe",
       });
     } catch (_) {}
 
     // Remove stale worktree entry
     try {
-      execSync(`git -C "${absBase}" worktree remove --force "${worktreeDir}" 2>/dev/null`, {
-        encoding: "utf-8", timeout: 10000,
+      execFileSync("git", ["-C", absBase, "worktree", "remove", "--force", worktreeDir], {
+        encoding: "utf-8", timeout: 10000, stdio: "pipe",
       });
     } catch (_) {}
 
     // Create the worktree
     try {
-      execSync(`git -C "${absBase}" worktree add "${worktreeDir}" -b "${branch}" HEAD`, {
-        encoding: "utf-8", timeout: 15000,
+      execFileSync("git", ["-C", absBase, "worktree", "add", worktreeDir, "-b", branch, "HEAD"], {
+        encoding: "utf-8", timeout: 15000, stdio: "pipe",
       });
     } catch (e) {
       throw new Error(`Failed to create worktree: ${e.message}`);
@@ -307,8 +312,8 @@ class TerminalManager extends EventEmitter {
         if (entry.isDirectory()) {
           const wtPath = path.join(worktreesRoot, entry.name);
           try {
-            execSync(`git -C "${absBase}" worktree remove --force "${wtPath}" 2>/dev/null`, {
-              encoding: "utf-8", timeout: 10000,
+            execFileSync("git", ["-C", absBase, "worktree", "remove", "--force", wtPath], {
+              encoding: "utf-8", timeout: 10000, stdio: "pipe",
             });
           } catch (_) {
             try { fs.rmSync(wtPath, { recursive: true, force: true }); } catch (_) {}
@@ -319,21 +324,23 @@ class TerminalManager extends EventEmitter {
 
     // Prune stale worktree refs
     try {
-      execSync(`git -C "${absBase}" worktree prune`, { encoding: "utf-8", timeout: 10000 });
+      execFileSync("git", ["-C", absBase, "worktree", "prune"], {
+        encoding: "utf-8", timeout: 10000, stdio: "pipe",
+      });
     } catch (_) {}
 
     // Delete cc-* branches
     try {
-      const branches = execSync(`git -C "${absBase}" branch --list "cc-*"`, {
-        encoding: "utf-8", timeout: 10000,
+      const branches = execFileSync("git", ["-C", absBase, "branch", "--list", "cc-*"], {
+        encoding: "utf-8", timeout: 10000, stdio: "pipe",
       }).trim();
       if (branches) {
         for (const b of branches.split("\n")) {
           const branchName = b.trim().replace(/^\* /, "");
           if (branchName) {
             try {
-              execSync(`git -C "${absBase}" branch -D "${branchName}"`, {
-                encoding: "utf-8", timeout: 10000,
+              execFileSync("git", ["-C", absBase, "branch", "-D", branchName], {
+                encoding: "utf-8", timeout: 10000, stdio: "pipe",
               });
             } catch (_) {}
           }

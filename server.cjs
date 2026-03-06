@@ -82,10 +82,10 @@ const state = {
   taskPlan: null,          // structured TaskPlan from planning phase
   memory: null,            // ProjectMemory instance
   hooks: null,             // HookRunner instance
-  guardrailResults: null,  // last guardrail results map (for late-joining SSE clients)
+  guardrailResults: null,  // last guardrail results map (for late-joining clients)
   // --- Conductor-inspired features (managed by ConductorExecutor) ---
   conductor: null,         // ConductorExecutor instance — owns taskStatus, retryQueue, timers
-  workflowSummary: null,   // last workflow summary object (for late-joining SSE clients)
+  workflowSummary: null,   // last workflow summary object (for late-joining clients)
 };
 
 // --- Helpers ---
@@ -102,7 +102,6 @@ function pushControllerLine(line) {
 }
 
 function broadcast(event, data) {
-  sm.broadcast(event, data);
   if (wsServer) wsServer.broadcast(event, data);
 }
 
@@ -403,7 +402,7 @@ function createConductor(plan) {
     maxConcurrentAgents: sm.maxConcurrentAgents,
   });
 
-  // Wire conductor events to SSE broadcasting
+  // Wire conductor events to WebSocket broadcasting
   conductor.on("statusChanged", (taskStatus) => {
     const maxC = conductor.getMaxConcurrent();
     broadcast("taskStatus", {

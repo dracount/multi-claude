@@ -1,14 +1,14 @@
 "use strict";
 
 /**
- * StateManager — owns core workflow state and SSE broadcasting.
+ * StateManager — owns core workflow state.
  *
  * Extracted from server.cjs to separate state management from orchestration
- * logic. All SSE client management and broadcasting goes through this class.
+ * logic. Broadcasting is handled by WsServer.
  *
  * Fields owned:
  *   running, phase, goal, model, terminalCount, iterations, currentIteration,
- *   sessions, stopped, reviewDone, sseClients, workflowStartedAt, postChecks
+ *   sessions, stopped, reviewDone, workflowStartedAt, postChecks
  */
 class StateManager {
   constructor() {
@@ -22,44 +22,13 @@ class StateManager {
     this.sessions = [];
     this.stopped = false;
     this.reviewDone = false;
-    this.sseClients = [];
     this.workflowStartedAt = null;
     this.postChecks = null;     // array of {check, pass, msg} after post-checks run
   }
 
   /**
-   * Broadcast an SSE event to all connected clients.
-   * Dead clients are automatically pruned.
-   */
-  broadcast(event, data) {
-    const msg = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-    for (let i = this.sseClients.length - 1; i >= 0; i--) {
-      try {
-        this.sseClients[i].write(msg);
-      } catch (_) {
-        this.sseClients.splice(i, 1);
-      }
-    }
-  }
-
-  /**
-   * Register an SSE client response object.
-   */
-  addClient(res) {
-    this.sseClients.push(res);
-  }
-
-  /**
-   * Remove an SSE client response object.
-   */
-  removeClient(res) {
-    const idx = this.sseClients.indexOf(res);
-    if (idx !== -1) this.sseClients.splice(idx, 1);
-  }
-
-  /**
    * Return the subset of init data that StateManager owns,
-   * for late-joining SSE clients.
+   * for late-joining clients.
    */
   toInitData() {
     return {

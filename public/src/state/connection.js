@@ -111,7 +111,7 @@ function processControllerLine(line) {
   }
 }
 
-// --- Event handlers (same logic as SSE handlers) ---
+// --- Event handlers ---
 
 const eventHandlers = {
   init(d) {
@@ -268,7 +268,7 @@ export function connect() {
   ws = new WebSocket(`${protocol}//${location.host}/ws`);
 
   ws.onopen = () => {
-    setState({ sseConnected: true });
+    setState({ connected: true });
   };
 
   ws.onmessage = (evt) => {
@@ -282,7 +282,7 @@ export function connect() {
   };
 
   ws.onclose = () => {
-    setState({ sseConnected: false });
+    setState({ connected: false });
     ws = null;
     reconnectTimer = setTimeout(connect, 2000);
   };
