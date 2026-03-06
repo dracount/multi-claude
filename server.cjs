@@ -26,6 +26,7 @@ const { StateManager } = require("./state-manager.cjs");
 const { ConductorExecutor } = require("./conductor.cjs");
 const { WsServer } = require("./ws-server.cjs");
 const { HistoryDB } = require("./database.cjs");
+const { AdapterRegistry } = require("./adapters/registry.cjs");
 
 const PORT = 3456;
 
@@ -62,6 +63,9 @@ const SYSTEM_PROMPT = buildSystemPrompt(TMUX_CONTROL);
 const sm = new StateManager();
 let wsServer = null; // Initialized after HTTP server starts
 
+// --- Multi-model adapter registry ---
+const adapterRegistry = new AdapterRegistry();
+
 // --- SQLite History Database ---
 const historyDb = new HistoryDB();
 // Migrate existing JSON history files on first startup
@@ -86,6 +90,7 @@ const state = {
   // --- Conductor-inspired features (managed by ConductorExecutor) ---
   conductor: null,         // ConductorExecutor instance — owns taskStatus, retryQueue, timers
   workflowSummary: null,   // last workflow summary object (for late-joining clients)
+  geminiPollTimer: null,   // setInterval ref for Gemini proposal polling (cleanup on stop)
 };
 
 // --- Helpers ---
@@ -131,10 +136,11 @@ function runTmuxSafe(...args) {
 
 // --- Unified terminal operations (delegates to node-pty or tmux) ---
 
-function tmStartSession(name, workDir) {
+function tmStartSession(name, workDir, options = {}) {
   if (tm) {
-    tm.startSession(name, workDir);
-    if (state.monitor) state.monitor.registerSession(name, workDir);
+    tm.startSession(name, workDir, options);
+    const adapter = options.adapter || null;
+    if (state.monitor) state.monitor.registerSession(name, workDir, adapter);
   } else {
     runTmux(`--start ${name} "${workDir}"`);
   }
@@ -176,10 +182,11 @@ function tmListSessions() {
   return sessions;
 }
 
-function tmRestoreSession(name, sessionId, workDir) {
+function tmRestoreSession(name, sessionId, workDir, options = {}) {
   if (tm) {
     tm.restoreSession(name, sessionId, workDir);
-    if (state.monitor) state.monitor.registerSession(name, workDir);
+    const adapter = options.adapter || null;
+    if (state.monitor) state.monitor.registerSession(name, workDir, adapter);
   } else {
     runTmux(`--restore ${name} ${sessionId} "${workDir}"`);
   }
@@ -301,6 +308,8 @@ function buildInitData() {
   if (state.workflowSummary) {
     initData.workflowSummary = state.workflowSummary;
   }
+  // Available model adapters
+  initData.availableModels = adapterRegistry.listAvailable();
   return initData;
 }
 
@@ -357,16 +366,22 @@ function retryWorkerTask(task) {
     // Get the working directory from controller output
     const workDir = getWorkDirForSession(task.name) || __dirname;
 
-    // Start new session
-    tmStartSession(task.name, workDir);
+    // Resolve adapter for this task's model
+    const modelName = task.model || (state.taskPlan && state.taskPlan.model) || sm.model || "sonnet";
+    const adapter = adapterRegistry.get(modelName);
+
+    // Start new session with adapter
+    tmStartSession(task.name, workDir, { adapter });
 
     // Mark as in_progress via conductor
     state.conductor.markRetryInProgress(task.name);
 
-    // Launch Claude Code in the new session
-    const model = sm.model || "sonnet";
+    // Launch model CLI in the new session
+    const launchCmd = adapter && adapter.available
+      ? adapter.buildLaunchCommand({ model: modelName, dangerouslySkipPermissions: true })
+      : `claude --dangerously-skip-permissions --model ${modelName}`;
     setTimeout(() => {
-      tmSendKeys(task.name, `claude --dangerously-skip-permissions --model ${model}`);
+      tmSendKeys(task.name, launchCmd);
       setTimeout(() => {
         tmSendKeys(task.name, "");
         setTimeout(() => {
@@ -374,7 +389,8 @@ function retryWorkerTask(task) {
           const { buildWorkerPrompt } = require("./task-schema.cjs");
           const memoryContext = state.memory ? state.memory.buildContext() : "";
           const prompt = buildWorkerPrompt(task, state.taskPlan.sharedContext || "", memoryContext);
-          tmSendKeys(task.name, prompt);
+          const formattedPrompt = adapter ? adapter.formatPrompt(prompt, task) : prompt;
+          tmSendKeys(task.name, formattedPrompt);
           setTimeout(() => {
             tmSendKeys(task.name, "");
           }, 1000);
@@ -625,12 +641,88 @@ async function runPostChecks(projectDir) {
 
 function buildPrompt(goal, terminalCount, model, iteration) {
   const terminalInstruction = buildTerminalInstruction(terminalCount);
-  const modelInstruction = buildModelInstruction(model);
+  const modelInstruction = buildModelInstruction(model, adapterRegistry.listAvailable());
 
   if (iteration === 0) {
     return buildGoalPrompt(SYSTEM_PROMPT, terminalInstruction, modelInstruction, goal);
   }
   return buildIterationPrompt(SYSTEM_PROMPT, terminalInstruction, modelInstruction, goal, iteration);
+}
+
+/**
+ * Spawn Gemini as a pty session for the proposal phase of planning.
+ * Gemini proposes, then Claude synthesizes the final JSON plan.
+ * @param {string} brief - The planning brief to send to Gemini
+ * @param {Function} onComplete - Called with Gemini's proposal text when done
+ */
+function spawnGeminiProposal(brief, onComplete) {
+  const sessionName = "planner-gemini";
+  const geminiAdapter = adapterRegistry.get("gemini");
+  const launchCmd = geminiAdapter.buildLaunchCommand({ dangerouslySkipPermissions: true });
+
+  // Spawn the pty session
+  tmStartSession(sessionName, __dirname, { adapter: geminiAdapter });
+
+  const msg = `[Gemini proposal phase: ${model}]`;
+  pushControllerLine(msg);
+  broadcast("controller", { line: msg });
+
+  // Launch Gemini CLI, wait, then send the brief
+  setTimeout(() => {
+    tmSendKeys(sessionName, launchCmd);
+    setTimeout(() => {
+      tmSendKeys(sessionName, "");
+      setTimeout(() => {
+        tmSendKeys(sessionName, brief);
+        setTimeout(() => {
+          tmSendKeys(sessionName, "");
+        }, 1000);
+      }, 2000);
+    }, 1000);
+  }, 1000);
+
+  // Poll for completion — look for the > prompt returning (Gemini idle)
+  let pollCount = 0;
+  const maxPolls = 120; // 4 minutes max
+  let lastSeenLineCount = 0;
+  const pollTimer = state.geminiPollTimer = setInterval(() => {
+    pollCount++;
+    const output = tmReadOutput(sessionName, 200);
+    const allLines = output.split("\n");
+
+    // Only broadcast NEW lines since last poll
+    if (allLines.length > lastSeenLineCount) {
+      const newLines = allLines.slice(lastSeenLineCount);
+      for (const line of newLines) {
+        if (line.trim()) {
+          pushControllerLine(`[gemini] ${line}`);
+          broadcast("controller", { line: `[gemini] ${line}` });
+        }
+      }
+      lastSeenLineCount = allLines.length;
+    }
+
+    // Check if Gemini is done — look for idle indicators
+    const isDone = output.includes("❯") || // Gemini prompt
+      (pollCount > 10 && tm && !tm.isAlive(sessionName)); // session exited
+
+    if (isDone || pollCount >= maxPolls) {
+      clearInterval(pollTimer);
+      state.geminiPollTimer = null;
+      const fullOutput = tmReadOutput(sessionName, 500);
+      try { tmStopSession(sessionName); } catch (_) {}
+
+      if (pollCount >= maxPolls) {
+        pushControllerLine("[Gemini proposal timed out — proceeding with Claude only]");
+        broadcast("controller", { line: "[Gemini proposal timed out — proceeding with Claude only]" });
+        onComplete(null);
+      } else {
+        pushControllerLine("[Gemini proposal complete]");
+        broadcast("controller", { line: "[Gemini proposal complete]" });
+        onComplete(fullOutput);
+      }
+    }
+  }, 2000);
 }
 
 function spawnControllerWithPrompt(prompt, model) {
@@ -884,7 +976,7 @@ function spawnController(goal, terminalCount, model, iteration) {
 
 function spawnReviewController(goal, model) {
   const terminalInstruction = buildTerminalInstruction("auto");
-  const modelInstruction = buildModelInstruction(model);
+  const modelInstruction = buildModelInstruction(model, adapterRegistry.listAvailable());
   const prompt = buildReviewPrompt(SYSTEM_PROMPT, terminalInstruction, modelInstruction, goal);
   const { child, flushBuffer } = spawnControllerWithPrompt(prompt, model);
 
@@ -1136,6 +1228,11 @@ function stopController() {
   if (projectDir) {
     try { tmCleanupWorktrees(projectDir); } catch (_) {}
   }
+  // Stop Gemini proposal poll timer
+  if (state.geminiPollTimer) {
+    clearInterval(state.geminiPollTimer);
+    state.geminiPollTimer = null;
+  }
   // Stop JSONL monitor
   if (state.monitor) {
     state.monitor.stop();
@@ -1309,80 +1406,128 @@ function spawnPlanningPhase(goal, terminalCount, model) {
   // Build planning prompt
   const memoryContext = state.memory ? state.memory.buildContext() : "";
   const terminalInstruction = buildTerminalInstruction(terminalCount);
-  const modelInstruction = buildModelInstruction(model);
+  const availableModels = adapterRegistry.listAvailable();
+  const modelInstruction = buildModelInstruction(model, availableModels);
   const planningPrompt = buildPlanningPrompt(
-    TMUX_CONTROL, goal, memoryContext, terminalInstruction, modelInstruction
+    TMUX_CONTROL, goal, memoryContext, terminalInstruction, modelInstruction, availableModels
   );
 
-  // Capture raw output for JSON extraction
+  // Two-stage planning: Gemini proposes → Claude synthesizes JSON plan
+  // Falls back to Claude-only if Gemini unavailable
   let rawOutput = "";
-  const { child, flushBuffer } = spawnControllerWithPrompt(planningPrompt, model);
+  const useGemini = adapterRegistry.isAvailable("gemini");
 
-  // Intercept stdout to capture raw output
-  const origListeners = child.stdout.listeners("data").slice();
-  child.stdout.removeAllListeners("data");
-  child.stdout.on("data", (chunk) => {
-    rawOutput += chunk.toString();
-    // Forward to original handlers for dashboard streaming
-    for (const fn of origListeners) fn(chunk);
-  });
-
-  child.on("exit", (code) => {
-    flushBuffer();
-    state.controllerProcess = null;
-
-    if (sm.stopped) {
-      finishRun("Stopped by user");
-      return;
+  const launchClaudePlanner = (geminiProposal) => {
+    let finalPrompt = planningPrompt;
+    if (geminiProposal) {
+      finalPrompt += `\n\n## Gemini's Proposal (for reference)\n\nA Gemini model analyzed this goal and produced the following proposal. Use it as input — adopt good ideas, discard bad ones, and produce your own JSON plan.\n\n${geminiProposal}`;
     }
 
-    if (code !== 0) {
-      pushControllerLine("[Planning failed — falling back to legacy mode]");
-      broadcast("controller", { line: "[Planning failed — falling back to legacy mode]" });
-      spawnController(goal, terminalCount, model, 0);
-      return;
-    }
+    const { child, flushBuffer } = spawnControllerWithPrompt(finalPrompt, model);
+    wireUpPlanningChild(child, flushBuffer, goal, terminalCount, model);
+  };
 
-    // Extract plan from output
-    const plan = extractPlanFromOutput(rawOutput);
-    if (!plan) {
-      pushControllerLine("[No structured plan found — falling back to legacy mode]");
-      broadcast("controller", { line: "[No structured plan found — falling back to legacy mode]" });
-      spawnController(goal, terminalCount, model, 0);
-      return;
-    }
+  if (useGemini) {
+    // Stage 1: Gemini proposal via pty session
+    const geminiBrief = `You are a senior technical lead analyzing a project goal. Propose a concrete technical approach.
 
-    const validation = validatePlan(plan);
-    if (!validation.valid) {
-      const errMsg = `[Plan validation errors: ${validation.errors.join("; ")}]`;
-      pushControllerLine(errMsg);
-      broadcast("controller", { line: errMsg });
-      pushControllerLine("[Falling back to legacy mode]");
-      broadcast("controller", { line: "[Falling back to legacy mode]" });
-      spawnController(goal, terminalCount, model, 0);
-      return;
-    }
+## Goal
+${goal}
 
-    // Plan is valid — store and broadcast with enhanced status tracking
-    state.taskPlan = plan;
-    state.conductor = createConductor(plan);
-    state.conductor.initTaskStatus();
+## Context
+${memoryContext || "No prior context."}
 
-    const planOkMsg = `\n--- Plan created: ${plan.tasks.length} tasks ---\n`;
-    pushControllerLine(planOkMsg);
-    broadcast("controller", { line: planOkMsg });
-    broadcast("plan", { plan });
-    broadcast("taskStatus", { taskStatus: getTaskStatus() });
+## Instructions
+Propose an implementation plan:
+1. Architecture and key components
+2. How to split work across parallel workers (${terminalInstruction})
+3. File ownership per worker (non-overlapping)
+4. Dependencies between tasks
+5. Risks and edge cases
 
-    if (state.hooks && state.hooks.hasHooks) {
-      state.hooks.run("plan.created", { plan });
-    }
+Be concrete and specific. Output your proposal as structured text, not JSON.`;
 
-    // Proceed to execution
-    setTimeout(() => {
-      spawnExecutionPhase(plan, model);
-    }, 1000);
-  });
+    spawnGeminiProposal(geminiBrief, (proposal) => {
+      if (proposal) {
+        pushControllerLine("[Stage 2: Claude synthesizing JSON plan from Gemini proposal]");
+        broadcast("controller", { line: "[Stage 2: Claude synthesizing JSON plan from Gemini proposal]" });
+      } else {
+        pushControllerLine("[Gemini unavailable — Claude planning solo]");
+        broadcast("controller", { line: "[Gemini unavailable — Claude planning solo]" });
+      }
+      launchClaudePlanner(proposal);
+    });
+  } else {
+    pushControllerLine("[Planner: Claude only (Gemini not available)]");
+    broadcast("controller", { line: "[Planner: Claude only (Gemini not available)]" });
+    launchClaudePlanner(null);
+  }
+
+  function wireUpPlanningChild(child, flushBuffer, goal, terminalCount, model) {
+    let planRawOutput = "";
+
+    // Intercept stdout to capture raw output
+    const origListeners = child.stdout.listeners("data").slice();
+    child.stdout.removeAllListeners("data");
+    child.stdout.on("data", (chunk) => {
+      planRawOutput += chunk.toString();
+      for (const fn of origListeners) fn(chunk);
+    });
+
+    child.on("exit", (code) => {
+      flushBuffer();
+      state.controllerProcess = null;
+
+      if (sm.stopped) {
+        finishRun("Stopped by user");
+        return;
+      }
+
+      if (code !== 0) {
+        pushControllerLine("[Planning failed — falling back to legacy mode]");
+        broadcast("controller", { line: "[Planning failed — falling back to legacy mode]" });
+        spawnController(goal, terminalCount, model, 0);
+        return;
+      }
+
+      const plan = extractPlanFromOutput(planRawOutput);
+      if (!plan) {
+        pushControllerLine("[No structured plan found — falling back to legacy mode]");
+        broadcast("controller", { line: "[No structured plan found — falling back to legacy mode]" });
+        spawnController(goal, terminalCount, model, 0);
+        return;
+      }
+
+      const validation = validatePlan(plan);
+      if (!validation.valid) {
+        const errMsg = `[Plan validation errors: ${validation.errors.join("; ")}]`;
+        pushControllerLine(errMsg);
+        broadcast("controller", { line: errMsg });
+        pushControllerLine("[Falling back to legacy mode]");
+        broadcast("controller", { line: "[Falling back to legacy mode]" });
+        spawnController(goal, terminalCount, model, 0);
+        return;
+      }
+
+      state.taskPlan = plan;
+      state.conductor = createConductor(plan);
+      state.conductor.initTaskStatus();
+
+      const planOkMsg = `\n--- Plan created: ${plan.tasks.length} tasks ---\n`;
+      pushControllerLine(planOkMsg);
+      broadcast("controller", { line: planOkMsg });
+      broadcast("plan", { plan });
+      broadcast("taskStatus", { taskStatus: getTaskStatus() });
+
+      if (state.hooks && state.hooks.hasHooks) {
+        state.hooks.run("plan.created", { plan });
+      }
+
+      setTimeout(() => {
+        spawnExecutionPhase(plan, model);
+      }, 1000);
+    });
+  }
 }
 
 /**
@@ -1393,7 +1538,7 @@ function spawnExecutionPhase(plan, model) {
   sm.phase = "build";
   sm.workflowStartedAt = Date.now();
   const memoryContext = state.memory ? state.memory.buildContext() : "";
-  const modelInstruction = buildModelInstruction(model);
+  const modelInstruction = buildModelInstruction(model, adapterRegistry.listAvailable());
   const executionPrompt = buildExecutionPrompt(TMUX_CONTROL, plan, memoryContext, modelInstruction);
 
   const { child, flushBuffer } = spawnControllerWithPrompt(executionPrompt, model);
@@ -1836,6 +1981,10 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, () => {
   console.log(`Dashboard: http://localhost:${PORT}`);
+  // Detect available model CLIs (runs async, non-blocking)
+  adapterRegistry.detectAll().catch(e => {
+    console.error("[adapter] Detection error:", e.message);
+  });
 });
 
 // --- WebSocket server ---

@@ -52,21 +52,31 @@ class JsonlMonitor extends EventEmitter {
   }
 
   /**
-   * Register a tmux session to monitor.
-   * @param {string} tmuxName - The tmux session name (without cc- prefix)
+   * Register a session to monitor.
+   * @param {string} tmuxName - The session name (without cc- prefix)
    * @param {string} workDir - The working directory of the session
+   * @param {Object} [adapter] - AgentAdapter instance for non-Claude models
    */
-  registerSession(tmuxName, workDir) {
+  registerSession(tmuxName, workDir, adapter = null) {
     if (this._sessions.has(tmuxName)) return;
 
-    const encoded = encodeProjectPath(workDir);
-    const projectDir = path.join(CLAUDE_PROJECTS_DIR, encoded);
+    let projectDir, filePattern;
+    if (adapter && adapter.name !== "claude") {
+      const fileInfo = adapter.getSessionFileInfo(workDir);
+      projectDir = fileInfo.dir;
+      filePattern = fileInfo.pattern;
+    } else {
+      const encoded = encodeProjectPath(workDir);
+      projectDir = path.join(CLAUDE_PROJECTS_DIR, encoded);
+      filePattern = "*.jsonl";
+    }
 
-    // Snapshot existing JSONL files so we can detect new ones
+    // Snapshot existing files so we can detect new ones
+    const ext = filePattern.replace("*", "");
     let initialFiles = new Set();
     try {
       if (fs.existsSync(projectDir)) {
-        const files = fs.readdirSync(projectDir).filter(f => f.endsWith(".jsonl"));
+        const files = fs.readdirSync(projectDir).filter(f => f.endsWith(ext));
         initialFiles = new Set(files);
       }
     } catch (_) {}
@@ -74,6 +84,7 @@ class JsonlMonitor extends EventEmitter {
     this._sessions.set(tmuxName, {
       workDir,
       projectDir,
+      filePattern,
       initialFiles,
       sessionFile: null,
       watcher: null,
@@ -84,6 +95,8 @@ class JsonlMonitor extends EventEmitter {
       sessionId: null,
       conversationBuffer: [],  // last 200 conversation events
       contextWarned: false,
+      adapter: adapter || null,
+      modelName: adapter ? adapter.name : "claude",
     });
 
     // Start polling if not already
@@ -156,7 +169,8 @@ class JsonlMonitor extends EventEmitter {
       try {
         if (!fs.existsSync(info.projectDir)) continue;
 
-        const currentFiles = fs.readdirSync(info.projectDir).filter(f => f.endsWith(".jsonl"));
+        const ext = (info.filePattern || "*.jsonl").replace("*", "");
+        const currentFiles = fs.readdirSync(info.projectDir).filter(f => f.endsWith(ext));
         const newFiles = currentFiles.filter(f => !info.initialFiles.has(f));
 
         if (newFiles.length > 0) {
@@ -222,6 +236,11 @@ class JsonlMonitor extends EventEmitter {
   }
 
   _processLine(tmuxName, info, line) {
+    // Delegate to adapter for non-Claude models
+    if (info.adapter && info.adapter.name !== "claude") {
+      return this._processAdapterLine(tmuxName, info, line);
+    }
+
     try {
       const msg = JSON.parse(line);
       info.lastActivity = Date.now();
@@ -300,6 +319,75 @@ class JsonlMonitor extends EventEmitter {
       }
     } catch (_) {
       // Not valid JSON, skip
+    }
+  }
+  /**
+   * Process a line of output using the adapter's parser (non-Claude models).
+   */
+  _processAdapterLine(tmuxName, info, line) {
+    const adapter = info.adapter;
+    const event = adapter.parseOutputLine(line);
+    if (!event) return;
+
+    info.lastActivity = Date.now();
+
+    // Extract state
+    if (event.state) {
+      if (event.state !== info.state) {
+        info.state = event.state;
+        this.emit("stateChange", tmuxName, event.state, { ...info.tokens });
+      }
+    }
+
+    // Extract tokens
+    if (event.usage) {
+      const tokens = adapter.extractTokenUsage(event);
+      if (tokens) {
+        info.tokens.input += tokens.input;
+        info.tokens.output += tokens.output;
+        info.tokens.cacheRead += tokens.cacheRead;
+        info.tokens.cacheCreation += tokens.cacheCreation;
+      }
+    }
+
+    // Context window warning
+    const totalContext = info.tokens.input + info.tokens.cacheRead;
+    if (totalContext > 150000 && !info.contextWarned) {
+      info.contextWarned = true;
+      this.emit("contextWarning", tmuxName, { totalContext, limit: 200000 });
+    }
+
+    // Emit normalized conversation events
+    if (event.content && Array.isArray(event.content)) {
+      for (const block of event.content) {
+        let evt = null;
+        if (block.type === "thinking") {
+          evt = { type: "thinking", content: truncate(block.thinking, 4000), timestamp: Date.now() };
+        } else if (block.type === "text") {
+          evt = { type: "text", content: truncate(block.text, 4000), timestamp: Date.now() };
+        } else if (block.type === "tool_use") {
+          evt = { type: "tool_call", toolName: block.name, toolId: block.id, input: truncateInput(block.input), timestamp: Date.now() };
+        } else if (block.type === "tool_result") {
+          evt = {
+            type: "tool_result",
+            toolId: block.tool_use_id,
+            content: typeof block.content === "string"
+              ? block.content.substring(0, 2000)
+              : JSON.stringify(block.content).substring(0, 2000),
+            timestamp: Date.now(),
+          };
+        }
+        if (evt) {
+          info.conversationBuffer.push(evt);
+          if (info.conversationBuffer.length > 200) info.conversationBuffer.shift();
+          this.emit("conversation", tmuxName, evt);
+        }
+      }
+    }
+
+    // Turn complete event
+    if (event.type === "turn_complete" && event.durationMs > 0) {
+      this.emit("turnComplete", tmuxName, event.durationMs);
     }
   }
 }
